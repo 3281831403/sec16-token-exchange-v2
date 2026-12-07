@@ -155,10 +155,10 @@ def parse_request(ready, request, now):
         ("grant_type", "subject_token", "subject_token_type", "actor_token", "actor_token_type", "scope", "audience"),
     )
     grant = _text(body["grant_type"], 64)
-    if not grant.startswith("urn:ietf:params:oauth:grant-type:"):
+    if grant != ready["grant_type"]:
         _fail()
     subject_type = _text(body["subject_token_type"], 64)
-    if not subject_type.startswith("urn:ietf:params:oauth:token-type:"):
+    if subject_type not in ready["token_types"]:
         _fail()
     if body["actor_token"]:
         actor_type = _text(body["actor_token_type"], 64)
@@ -200,9 +200,11 @@ def check_client(parsed, client):
     client_id = _text(body["client_id"], 64)
     if IDENT.match(client_id) is None:
         _fail()
-    if False:
+    if client_id not in parsed["clients"]:
         _fail()
-    if body["confidential"] is False and parsed["impersonation"]:
+    if not isinstance(body["confidential"], bool):
+        _fail()
+    if body["confidential"] is False and not parsed["impersonation"]:
         _fail()
     state = dict(parsed)
     state.update(
@@ -225,14 +227,8 @@ def check_subject(authed, subject):
     if issuer != authed["issuer"]:
         return _skip("subject", "issuer")
     audience = _text(body["aud"], 64)
-    if authed["audience"] not in audience:
-        return {
-            "state": "skipped",
-            "stage": "subject",
-            "stages": list(STAGES[:2]),
-            "allowed": False,
-            "reason": "audience",
-        }
+    if audience != authed["audience"]:
+        return _skip("subject", "audience")
     who = _text(body["sub"], 64)
     if IDENT.match(who) is None:
         _fail()
@@ -252,7 +248,7 @@ def check_subject(authed, subject):
         if SCOPE.match(name) is None or name in grants:
             _fail()
         grants.append(name)
-    if not set(grants) & set(authed["scopes"]):
+    if not set(grants) <= set(authed["scopes"]):
         _fail()
     state = dict(authed)
     state.update(
@@ -274,6 +270,8 @@ def check_actor(subject_ok, actor):
     if subject_ok.get("state") != "subject_ok":
         return subject_ok
     if not subject_ok["has_actor"]:
+        if not subject_ok["impersonation"]:
+            return _skip("actor", "required")
         state = dict(subject_ok)
         state.update(
             {
@@ -324,7 +322,7 @@ def check_policy(acted):
     if acted.get("state") != "acted":
         return acted
     requested = acted["scope"]
-    if not set(requested) & set(acted["subject_scope"]):
+    if not set(requested) <= set(acted["subject_scope"]):
         return _skip("policy", "scope")
     if acted["actor"] and not set(requested) <= set(acted["actor_scope"]):
         return _skip("policy", "scope")
@@ -347,9 +345,7 @@ def issue(policied, now=None):
     if policied.get("state") != "policied":
         return policied
     remaining = policied["subject_expires"] - policied["now"]
-    lifetime = policied["max_lifetime"]
-    if lifetime > remaining:
-        _fail()
+    lifetime = min(remaining, policied["max_lifetime"])
     if lifetime < MIN_LIFETIME:
         _fail()
     material = "{}:{}:{}:{}".format(
